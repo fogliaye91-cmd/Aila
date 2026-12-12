@@ -171,8 +171,20 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
             const auto run_range = [&](int offset, int length, bool defer_hist) {
                 const bf16* input = buf_.linear_all.data_as<bf16>() + static_cast<size_t>(offset) * linear_all_dim_;
                 bf16* output = buf_.attn_out.data_as<bf16>() + static_cast<size_t>(offset) * linear_kv_dim_;
+#ifdef AUREX_XE2
+                // AEC 2026-12-12: Xe2 上 gdn_chunk_scan_xmx_f32 的数值是错的
+                // （与参考 kernel gdn_chunk_scan_f32 逐元素比：raw rel_rms 1.6、state 发散到 1e37；
+                //  Aila 侧表现为 length>=512 后输出变成 "!!!!!!!!"）。而且它对代码形状极敏感：
+                //  原始的 128 B slm_block_load 会让 kernel 永不完成，改小粒度后不挂但数值仍错。
+                // 因此 Xe2 默认走参考 kernel；需要继续调试时用 AILA_Q4E_GDN_XMX_SCAN=1 打开。
+                // 代价：pp2048 从 ~1891 降到 ~1202 tok/s（但比原来 tile=256 绕行的 ~899 快）。
+                // 详见 tasks-xe2/T2-HANDOFF.md §18。
+                const bool use_gdn_xmx = (length >= 512) && !interior &&
+                    aila::env::read_flag("AILA_Q4E_GDN_XMX_SCAN", false);
+#else
                 const bool use_gdn_xmx = (length >= 512) && !interior &&
                     aila::env::read_flag("AILA_Q4E_GDN_XMX_SCAN", true);
+#endif
                 if (gdn_chunk_mode_ > 0 && (count > 64 || !cold_epoch_enabled_) &&
                     ops::try_linear_delta_prefill_chunked(ctx, layer.geom, d_weights, d_state,
                         gdn_chunk_scratch_, input, output, length, use_gdn_xmx)) {
