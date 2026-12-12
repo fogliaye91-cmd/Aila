@@ -581,6 +581,13 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         return hc_up_event;
     }
 
+    static const bool s_e2e_hc = std::getenv("AILA_E2E_TRACE") != nullptr;
+    auto hc_mark = [&](const char* tag, bool sync) {
+        if (!s_e2e_hc) return;
+        if (sync) ctx.synchronize();
+        std::fprintf(stderr, "[e2e] hc %s%s\n", tag, sync ? " (synced)" : "");
+        std::fflush(stderr);
+    };
     if (hc.w8a16) {
         const auto n_v = aurex::TensorView::make_2d(buf_.hc_N.data(), count, hc_dim, aurex::DType::BF16);
         const auto md_v = aurex::TensorView::make_2d(buf_.hc_mix_down.data(), count, lowrank, aurex::DType::BF16);
@@ -598,12 +605,14 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         } else {
             aurex::gemm_w8a16_bf16(ctx.aurex(), n_v, wd_v, sd_v, md_v, 64);
         }
+        hc_mark("down_gemm", true);
         apply_silu_div4(ctx, buf_.hc_mix_down, static_cast<size_t>(count) * lowrank);
         if (count <= 4) {
             aurex::gemv_w8a16_bf16(ctx.aurex(), wu_v, su_v, md_v, mu_v, 64);
         } else {
             aurex::gemm_w8a16_bf16(ctx.aurex(), md_v, wu_v, su_v, mu_v, 64);
         }
+        hc_mark("up_gemm", true);
     } else {
         DenseLinear(ctx, hc.input_mix_weight_down, hc.mix_down_w, buf_.hc_N, buf_.hc_mix_down,
                     count, lowrank, hc_dim);
@@ -626,6 +635,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
     if (with_inject) {
         DenseLinear(ctx, hc.block_inject_weight, hc.inject_w, buf_.hc_N, buf_.hc_inject_buf,
                     count, 4, hc_dim);
+        hc_mark("inject_gemm", true);
         apply_two_sigmoid_div4(ctx, buf_.hc_inject_buf, buf_.hc_inject_f32, static_cast<size_t>(count) * 4);
     }
     return std::nullopt;
@@ -934,7 +944,22 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     // route kernel's in-flight release point.
     static const bool s_join_release = aila::env::read_flag("AILA_Q4E_JOIN_RELEASE", true);
     static const bool s_fuse_shared = aila::env::read_flag("AILA_Q4E_MOE_SHARED_FUSED", true);
+    // TEMP-DIAG(2026-12-12): 端到端定位。AILA_E2E_TRACE=1 时逐层逐 stage 打点（默认关闭，零行为影响）
+    static const bool s_e2e_trace = std::getenv("AILA_E2E_TRACE") != nullptr;
+    static const bool s_e2e_sync = std::getenv("AILA_E2E_SYNC") != nullptr;
+    static thread_local int t_e2e_L = -1;
+    auto e2e_mark = [&](const char* tag, bool sync) {
+        if (!s_e2e_trace) return;
+        if (sync || s_e2e_sync) ctx.synchronize();
+        std::fprintf(stderr, "[e2e] L=%d %s\n", t_e2e_L, tag);
+        std::fflush(stderr);
+    };
     auto stage = [&](int s) {
+        if (s_e2e_trace) {
+            if (s_e2e_sync) ctx.synchronize();
+            std::fprintf(stderr, "[e2e] L=%d stage=%d%s\n", t_e2e_L, s, s_e2e_sync ? " (synced)" : "");
+            std::fflush(stderr);
+        }
         if (!s_stages && !s_work_summary) return;
         if (s_stages) ctx.synchronize();
         const auto now = prof_clock::now();
@@ -1036,10 +1061,23 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     // the deferred CPU join drained at every full-attention layer boundary.
     static const bool s_qsa_block_native = aila::env::read_flag("AILA_QSA_BLOCK_NATIVE", true);
 
+    // AEC 2026-12-12: dump embedding 输出（= buf_.x，层循环之前），
+    // 对应 transformers 的 hidden_states[0]，用于验证 tokenization+embedding 这条基础通路。
+    if (!s_dump_dir.empty()) {
+        std::string ep = s_dump_dir + "/x_embed_c" + std::to_string(count) + ".bin";
+        dump_hidden_row(ctx, ep, buf_.x, count - 1, hidden_size_);
+    }
+
     // 2. 48 Transformer Layers
     for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
         auto& layer = layers_[L];
         auto& cache = session.layerCaches_[L];
+        t_e2e_L = L;
+        if (s_e2e_trace && L == 0) {
+            std::fprintf(stderr, "[e2e] === L=0 count=%d start_pos=%d prefill=%d remaining=%d\n",
+                         count, start_pos, (int)is_prefill, options.prefill_remaining);
+            std::fflush(stderr);
+        }
         if (!s_dump_dir.empty() || s_stages || dev_trace ||
             (!layer.is_linear && (start_pos + count) > 2051 &&
              (!s_qsa_block_native || count > 4 || verify_rows_alignment_))) {
@@ -1199,6 +1237,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                        cfg_.num_experts, hidden_size_);
         }
         hsplit_add(host_moe_front_ms, t_moe_front);
+        e2e_mark(moe_front_fused ? "moe_front_fused_submitted" : "router_gemm_submitted", false);
         if (verification_router_inputs_for_test_ && options.decode_verification && count == 2)
             ctx.queue().memcpy(verification_router_inputs_for_test_ + size_t(L) * 2 * hidden_size_,
                 buf_.x.data(), size_t(2) * hidden_size_ * sizeof(bf16));
@@ -1235,6 +1274,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
         hsplit_add(host_topk_submit_ms, t_topk);
         dev_mark(kDevRouter);
+        e2e_mark("router_kernel_submitted", false);
         auto bind_actual_route = [&] {
             if (s_route_replay_count && count == 1 && L >= 0 && L < 64 &&
                 adaptive_cache_.IsAllocated()) {
@@ -1260,11 +1300,13 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             }
         };
         auto wait_actual_route = [&] {
+            e2e_mark("enter_route_wait", false);
             const auto begin = prof_clock::now();
             if (L == 0 && adaptive_cache_.HasPendingSwaps()) {
                 adaptive_cache_.CompletePendingSwaps();
             }
             actual_route_event.wait_and_throw();
+            e2e_mark("route_wait_done", false);
             if (fused_x_stagein) {
                 expert_executor_.MarkComputeQueueSyncedAfterRoute();
             }
@@ -1405,8 +1447,16 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         dev_mark(kDevResid);
 
         if (!s_dump_dir.empty()) {
-            std::string dump_path = s_dump_dir + "/layer_" + std::to_string(L) + ".bin";
+            std::string dump_path = s_dump_dir + "/layer_" + std::to_string(L) +
+                                    "_c" + std::to_string(count) +
+                                    "_s" + std::to_string(start_pos) + ".bin";
             dump_hidden_row(ctx, dump_path, buf_.hidden4, count - 1, 4 * hidden_size_);
+            // AEC 2026-12-12: 额外 dump 2048 维的 layer 输出（buf_.x），
+            // 这样能与 transformers 的 hidden_states[i] 直接逐层对比（layer_L.bin 是 4*hidden 的 HC 形态，不可比）。
+            // 带 count 后缀：prefill(count=45) 与 decode(count=1) 不会互相覆盖
+            std::string x_path = s_dump_dir + "/x_" + std::to_string(L) + "_c" + std::to_string(count) +
+                                 "_s" + std::to_string(start_pos) + ".bin";
+            dump_hidden_row(ctx, x_path, buf_.x, count - 1, hidden_size_);
         }
     }
 
@@ -1508,7 +1558,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         dev_mark(kDevHead);
 
         if (!s_dump_dir.empty()) {
-            std::string logits_path = s_dump_dir + "/logits.bin";
+            std::string logits_path = s_dump_dir + "/logits_c" + std::to_string(count) +
+                                      "_s" + std::to_string(start_pos) + ".bin";
             dump_hidden_row(ctx, logits_path, buf_.logits, 0, cfg_.vocab_size);
         }
     }
